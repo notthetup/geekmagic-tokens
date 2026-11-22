@@ -171,7 +171,10 @@ fn parse_codex(body: &[u8]) -> Result<Reading, Fail> {
     let now = Instant::now();
     let window = |w: Win| Window {
         used: (w.used_percent.clamp(0.0, 100.0) + 0.5) as u32,
-        resets: w.reset_after_seconds.map(|s| now + Duration::from_secs(s)),
+        resets: w
+            .reset_after_seconds
+            .and_then(Duration::try_from_secs)
+            .and_then(|d| now.checked_add(d)),
     };
     Ok(Reading {
         session: limits.primary_window.map(window),
@@ -208,5 +211,5 @@ fn reset_instant(value: &str) -> Option<Instant> {
         time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()?;
     let now = crate::clock::utc()?;
     let seconds = (reset - now).whole_seconds().max(0) as u64;
-    Some(Instant::now() + Duration::from_secs(seconds))
+    Instant::now().checked_add(Duration::try_from_secs(seconds)?)
 }
