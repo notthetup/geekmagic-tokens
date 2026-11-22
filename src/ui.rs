@@ -1,12 +1,17 @@
-use std::time::{Duration, Instant};
+use alloc::{
+    borrow::ToOwned,
+    format,
+    string::{String, ToString},
+};
+use embassy_time::{Duration, Instant};
 
 use embedded_graphics::{
     image::{Image, ImageRaw},
     mono_font::{
-        ascii::{FONT_10X20, FONT_8X13},
         MonoTextStyle,
+        ascii::{FONT_8X13, FONT_10X20},
     },
-    pixelcolor::{raw::BigEndian, Rgb565},
+    pixelcolor::{Rgb565, raw::BigEndian},
     prelude::*,
     primitives::{PrimitiveStyle, Rectangle},
     text::{Alignment, Baseline, Text},
@@ -39,7 +44,9 @@ where
     D: DrawTarget<Color = Rgb565>,
 {
     let heading = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
-    let ip = state.ip.map_or_else(|| String::from("Connecting..."), |ip| ip.to_string());
+    let ip = state
+        .ip
+        .map_or_else(|| String::from("Connecting..."), |ip| ip.to_string());
     let ip = ip.as_str();
     let (title, logo) = match screen {
         Screen::Codex => ("Codex", CODEX_LOGO),
@@ -62,7 +69,10 @@ where
             let age = now - reading.at;
             let footer = match problem {
                 Some(Problem::SignInAgain) => String::from("Sign in again"),
-                _ if age > stale_after => format!("Updated {} ago", span(Duration::from_secs(age.as_secs() / 60 * 60))),
+                _ if age > stale_after => format!(
+                    "Updated {} ago",
+                    span(Duration::from_secs(age.as_secs() / 60 * 60))
+                ),
                 _ => ip.to_owned(),
             };
             footnote(target, &footer)?;

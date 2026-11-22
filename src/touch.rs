@@ -1,32 +1,4 @@
-use std::time::{Duration, Instant};
-
-use esp_idf_svc::sys::{self, esp, EspError};
-
-// The SmallTV Pro top electrode uses GPIO32 (T9 on classic ESP32).
-const PAD: sys::touch_pad_t = sys::touch_pad_t_TOUCH_PAD_NUM9;
-
-pub struct TouchPad;
-
-impl TouchPad {
-    pub fn new() -> Result<Self, EspError> {
-        // The legacy ESP-IDF driver owns the touch peripheral for the app lifetime.
-        unsafe {
-            esp!(sys::touch_pad_init())?;
-            esp!(sys::touch_pad_set_fsm_mode(
-                sys::touch_fsm_mode_t_TOUCH_FSM_MODE_SW
-            ))?;
-            esp!(sys::touch_pad_config(PAD, 0))?;
-        }
-        Ok(Self)
-    }
-
-    pub fn read(&self) -> Result<u16, EspError> {
-        let mut value = 0;
-        // The value lives until the synchronous measurement returns.
-        unsafe { esp!(sys::touch_pad_read(PAD, &mut value))? };
-        Ok(value)
-    }
-}
+use embassy_time::{Duration, Instant};
 
 pub struct Button {
     baseline: u32,

@@ -1,276 +1,315 @@
-use std::{
-    error::Error,
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        Mutex,
-        mpsc::Sender,
-    },
-    thread,
-    time::Duration,
+use core::{
+    fmt::Write as _,
+    sync::atomic::{AtomicU32, Ordering},
 };
 
-use esp_idf_svc::{
-    eventloop::{EspSubscription, EspSystemEventLoop, System},
-    hal::{modem::Modem, reset},
-    http::{
-        server::{Configuration as HttpConfig, EspHttpConnection, EspHttpServer, Request},
-        Method,
-    },
-    io::Write,
-    nvs::EspDefaultNvsPartition,
-    ota::EspOta,
-    sys,
-    netif::IpEvent,
-    sntp::EspSntp,
-    wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent},
+use embassy_futures::select::{Either, select};
+use embassy_net::{Runner, Stack, tcp::TcpSocket};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
+use embassy_time::{Duration, Instant, Timer};
+use embedded_io_async::Write as _;
+use esp_println::println;
+use esp_radio::wifi::{Interface, WifiController};
+use heapless::String;
+
+use crate::{
+    LAST_DRAW_S, SHOWING_CLAUDE, TAPS, TOUCH, TOUCH_BASELINE, TOUCH_MAX, TOUCH_MIN, backlight,
+    clock, display, https, ota, storage, ui, usage,
 };
 
-use crate::{claude, codex, display, ui::Screen, usage};
-
-/// Shared secret for the write endpoints, baked in at build time (see `.env`).
-const TOKEN: &str = env!("DEVICE_TOKEN");
-
-/// Boot-time Wi‑Fi join stats for `GET /status`.
+static DROP_WIFI: Signal<CriticalSectionRawMutex, u64> = Signal::new();
 static WIFI_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
-static WIFI_UP_S: AtomicU32 = AtomicU32::new(0);
-static WIFI_LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 
-pub fn wifi_summary() -> String {
-    format!(
-        "wifi: joined at {}s after {} attempt(s){}\n",
-        WIFI_UP_S.load(Ordering::Relaxed),
-        WIFI_ATTEMPTS.load(Ordering::Relaxed),
-        match WIFI_LAST_ERROR.lock().unwrap().as_str() {
-            "" => String::new(),
-            err => format!(", last failure: {err}"),
-        }
-    )
+#[embassy_executor::task]
+pub async fn network(mut runner: Runner<'static, Interface>) {
+    runner.run().await;
 }
 
-/// Set by `/debug/drop` to keep the device offline for a while.
-static HOLD_OFFLINE: AtomicBool = AtomicBool::new(false);
-
-/// Keeps Wi‑Fi and the OTA server alive for as long as it is held.
-pub struct Net {
-    _wifi: BlockingWifi<EspWifi<'static>>,
-    _server: EspHttpServer<'static>,
-    _reconnect: EspSubscription<'static, System>,
-    _online: EspSubscription<'static, System>,
-    _sntp: EspSntp<'static>,
-}
-
-pub fn start(
-    modem: Modem,
-    ssid: &str,
-    password: &str,
-    nvs: EspDefaultNvsPartition,
-    wake: Sender<usage::Wake>,
-    state: usage::Shared,
-) -> Result<Net, Box<dyn Error>> {
-    let sysloop = EspSystemEventLoop::take()?;
-    let mut wifi = BlockingWifi::wrap(
-        EspWifi::new(modem, sysloop.clone(), Some(nvs.clone()))?,
-        sysloop.clone(),
-    )?;
-    wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-        ssid: ssid.try_into().map_err(|_| "SSID too long")?,
-        password: password.try_into().map_err(|_| "password too long")?,
-        ..Default::default()
-    }))?;
-    wifi.start()?;
-    // Keep trying until we have an address; giving up would leave the device offline for good.
+#[embassy_executor::task]
+pub async fn connect(mut controller: WifiController<'static>) {
     loop {
-        let attempt = WIFI_ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
-        match wifi.connect().and_then(|_| wifi.wait_netif_up()) {
-            Ok(()) => break,
-            Err(err) => {
-                log::warn!("Wi-Fi attempt {attempt} failed: {err}");
-                *WIFI_LAST_ERROR.lock().unwrap() = err.to_string();
-                let _ = wifi.disconnect();
-                thread::sleep(Duration::from_secs(3));
+        WIFI_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        match controller.connect_async().await {
+            Ok(_) => {
+                usage::WAKE.signal(());
+                if let Either::Second(seconds) =
+                    select(controller.wait_for_disconnect_async(), DROP_WIFI.wait()).await
+                {
+                    let _ = controller.disconnect_async().await;
+                    Timer::after_secs(seconds).await;
+                    continue;
+                }
             }
+            Err(err) => println!("Wi-Fi: {err:?}"),
+        }
+        Timer::after_secs(3).await;
+    }
+}
+
+#[embassy_executor::task]
+pub async fn server(stack: Stack<'static>, flash: &'static storage::Shared) {
+    let (mut rx, mut tx) = ([0; 1024], [0; 512]);
+    stack.wait_config_up().await;
+    if let Err(err) = ota::confirm_boot(&mut *flash.lock().await) {
+        println!("OTA: {err}");
+    }
+    loop {
+        stack.wait_config_up().await;
+        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+        socket.set_timeout(Some(Duration::from_secs(3)));
+        if socket.accept(80).await.is_err() {
+            Timer::after_millis(100).await;
+            continue;
+        }
+        let reboot = serve(&mut socket, flash, stack).await;
+        socket.close();
+        let _ = socket.flush().await;
+        if reboot {
+            Timer::after_millis(250).await;
+            esp_hal::system::software_reset();
         }
     }
-    WIFI_UP_S.store(display::uptime_s(), Ordering::Relaxed);
-    let ip = wifi.wifi().sta_netif().get_ip_info()?.ip;
-    state.lock().unwrap().ip = Some(ip);
-
-    // Network time drives the night dimming.
-    let sntp = EspSntp::new_default()?;
-
-    // ESP-IDF does not rejoin on its own after the access point drops us.
-    let reconnect = sysloop.subscribe::<WifiEvent, _>(|event| {
-        if matches!(event, WifiEvent::StaDisconnected(_)) && !HOLD_OFFLINE.load(Ordering::Relaxed) {
-            log::warn!("Wi-Fi dropped, reconnecting");
-            unsafe { sys::esp_wifi_connect() };
-        }
-    })?;
-    // Poll as soon as we are back instead of waiting out the minute.
-    let (online_state, online_wake) = (state.clone(), wake.clone());
-    let online = sysloop.subscribe::<IpEvent, _>(move |event| {
-        if let IpEvent::DhcpIpAssigned(assignment) = event {
-            online_state.lock().unwrap().ip = Some(assignment.ip());
-            let _ = online_wake.send(usage::Wake::Online);
-        }
-    })?;
-
-    // `curl --data-binary @app.bin http://<ip>/update` replaces the running firmware.
-    let mut server = EspHttpServer::new(&HttpConfig::default())?;
-    server.fn_handler("/update", Method::Post, |mut req| -> Result<(), Box<dyn Error>> {
-        if !authorized(&req) {
-            return deny(req);
-        }
-        let mut ota = EspOta::new()?;
-        let mut update = ota.initiate_update()?;
-        let mut buf = vec![0; 4096];
-        let mut total = 0;
-        loop {
-            let n = req.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            update.write_all(&buf[..n])?;
-            total += n;
-        }
-        update.complete()?;
-        req.into_ok_response()?
-            .write_all(format!("Wrote {total} bytes, restarting\n").as_bytes())?;
-        thread::spawn(|| {
-            thread::sleep(Duration::from_secs(1));
-            reset::restart();
-        });
-        Ok(())
-    })?;
-
-    let screen_state = state.clone();
-    server.fn_handler("/debug/screen.bmp", Method::Get, move |req| -> Result<(), Box<dyn Error>> {
-        let screen = if display::SHOWING_CLAUDE.load(Ordering::Relaxed) {
-            Screen::Claude
-        } else {
-            Screen::Codex
-        };
-        let mut resp = req.into_response(200, None, &[("Content-Type", "image/bmp")])?;
-        let state = screen_state.lock().unwrap();
-        display::render_bmp(screen, &state, |bytes| resp.write_all(bytes))?;
-        Ok(())
-    })?;
-
-    let pause_state = state.clone();
-    server.fn_handler("/debug/pause", Method::Post, move |req| -> Result<(), Box<dyn Error>> {
-        if !authorized(&req) {
-            return deny(req);
-        }
-        let secs = query(req.uri(), "secs");
-        let age = query(req.uri(), "age");
-        usage::pause(secs);
-        let mut state = pause_state.lock().unwrap();
-        let state = &mut *state;
-        for reading in [&mut state.codex.reading, &mut state.claude.reading].into_iter().flatten() {
-            reading.at = reading.at.checked_sub(Duration::from_secs(age)).unwrap_or(reading.at);
-        }
-        req.into_ok_response()?
-            .write_all(format!("Polling paused for {secs}s, reading aged {age}s\n").as_bytes())?;
-        Ok(())
-    })?;
-
-    // `POST /debug/brightness?percent=N` overrides the backlight; percent=0 follows the clock again.
-    server.fn_handler("/debug/brightness", Method::Post, |req| -> Result<(), Box<dyn Error>> {
-        if !authorized(&req) {
-            return deny(req);
-        }
-        let percent = query(req.uri(), "percent") as u32;
-        crate::backlight::OVERRIDE.store(percent, Ordering::Relaxed);
-        req.into_ok_response()?
-            .write_all(format!("Brightness override {percent}%\n").as_bytes())?;
-        Ok(())
-    })?;
-
-    server.fn_handler("/status", Method::Get, move |req| -> Result<(), Box<dyn Error>> {
-        let text = state.lock().unwrap().describe();
-        req.into_ok_response()?.write_all(text.as_bytes())?;
-        Ok(())
-    })?;
-
-    // `POST /debug/drop?secs=N` drops Wi‑Fi and stays offline for N seconds, to test recovery.
-    server.fn_handler("/debug/drop", Method::Post, |req| -> Result<(), Box<dyn Error>> {
-        if !authorized(&req) {
-            return deny(req);
-        }
-        let secs = query(req.uri(), "secs");
-        req.into_ok_response()?
-            .write_all(format!("Dropping Wi-Fi for {secs}s\n").as_bytes())?;
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(500));
-            HOLD_OFFLINE.store(secs > 0, Ordering::Relaxed);
-            unsafe { sys::esp_wifi_disconnect() };
-            if secs > 0 {
-                thread::sleep(Duration::from_secs(secs));
-                HOLD_OFFLINE.store(false, Ordering::Relaxed);
-                unsafe { sys::esp_wifi_connect() };
-            }
-        });
-        Ok(())
-    })?;
-
-    // `curl --data-binary @auth.json http://<ip>/auth` hands the device its own Codex login.
-    let (codex_nvs, codex_wake) = (nvs.clone(), wake.clone());
-    server.fn_handler("/auth", Method::Post, move |mut req| -> Result<(), Box<dyn Error>> {
-        if !authorized(&req) {
-            return deny(req);
-        }
-        codex::save_auth(&codex_nvs, &read_body(&mut req)?)?;
-        let _ = codex_wake.send(usage::Wake::NewAuth);
-        req.into_ok_response()?.write_all(b"Saved\n")?;
-        Ok(())
-    })?;
-
-    // `curl --data-binary @.device-auth/claude.json http://<ip>/auth/claude` hands over the Claude token.
-    server.fn_handler("/auth/claude", Method::Post, move |mut req| -> Result<(), Box<dyn Error>> {
-        if !authorized(&req) {
-            return deny(req);
-        }
-        claude::save_auth(&nvs, &read_body(&mut req)?)?;
-        let _ = wake.send(usage::Wake::NewAuth);
-        req.into_ok_response()?.write_all(b"Saved\n")?;
-        Ok(())
-    })?;
-
-    Ok(Net { _wifi: wifi, _server: server, _reconnect: reconnect, _online: online, _sntp: sntp })
 }
 
-fn query(uri: &str, key: &str) -> u64 {
-    let query = uri.split_once('?').map_or("", |(_, q)| q);
+async fn serve(socket: &mut TcpSocket<'_>, flash: &storage::Shared, stack: Stack<'_>) -> bool {
+    let mut buffer = [0; 1024];
+    let mut len = 0;
+    let mut headers = [httparse::EMPTY_HEADER; 16];
+    let mut request = httparse::Request::new(&mut headers);
+    let end = loop {
+        match socket.read(&mut buffer[len..]).await {
+            Ok(n) if n > 0 => len += n,
+            _ => return false,
+        }
+        // Parse only after all headers arrive, keeping the initial body bytes.
+        if let Some(end) = buffer[..len].windows(4).position(|w| w == b"\r\n\r\n") {
+            break end + 4;
+        }
+        if len == buffer.len() {
+            reply(socket, "431 Request Header Fields Too Large", "").await;
+            return false;
+        }
+    };
+    if request.parse(&buffer[..end]) != Ok(httparse::Status::Complete(end)) {
+        reply(socket, "400 Bad Request", "").await;
+        return false;
+    }
+
+    match (request.method, request.path) {
+        (Some("GET"), Some("/status")) => {
+            let mut body = String::<640>::new();
+            let _ = write!(
+                body,
+                "geekmagic-tokens (esp-hal)\nscreen: {}\nbrightness: {}%\ntouch: baseline {}, last {} ({}..{}), taps {}\n",
+                if SHOWING_CLAUDE.load(Ordering::Relaxed) {
+                    "Claude"
+                } else {
+                    "Codex"
+                },
+                backlight::LEVEL.load(Ordering::Relaxed),
+                TOUCH_BASELINE.load(Ordering::Relaxed),
+                TOUCH.load(Ordering::Relaxed),
+                TOUCH_MIN.load(Ordering::Relaxed),
+                TOUCH_MAX.load(Ordering::Relaxed),
+                TAPS.load(Ordering::Relaxed),
+            );
+            let _ = writeln!(
+                body,
+                "clock: {}\nhttps (0 pending, 1 error, 2 timeout, 3 rejected certificate): auth={} chatgpt={} anthropic={} wrong-root={}",
+                clock::utc().is_some(),
+                https::OPENAI_AUTH.load(Ordering::Relaxed),
+                https::CHATGPT.load(Ordering::Relaxed),
+                https::ANTHROPIC.load(Ordering::Relaxed),
+                https::WRONG_ROOT.load(Ordering::Relaxed),
+            );
+            let state = usage::snapshot();
+            let uptime = Instant::now().as_secs() as u32;
+            let _ = writeln!(
+                body,
+                "uptime: {uptime}s\nlast redraw: {}s ago\nwifi attempts: {}\npolls: {}",
+                uptime.saturating_sub(LAST_DRAW_S.load(Ordering::Relaxed)),
+                WIFI_ATTEMPTS.load(Ordering::Relaxed),
+                state.version
+            );
+            let mut out = alloc::string::String::from(body.as_str());
+            out += &state.codex.describe("codex");
+            out += &state.claude.describe("claude");
+            reply(socket, "200 OK", &out).await;
+        }
+        (Some("GET"), Some("/debug/screen.bmp")) => {
+            let mut state = usage::snapshot();
+            state.ip = stack.config_v4().map(|cfg| cfg.address.address());
+            let screen = if SHOWING_CLAUDE.load(Ordering::Relaxed) {
+                ui::Screen::Claude
+            } else {
+                ui::Screen::Codex
+            };
+            let mut header = String::<160>::new();
+            let _ = write!(
+                header,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                display::BMP_SIZE
+            );
+            if socket.write_all(header.as_bytes()).await.is_ok() {
+                let _ = display::write_bmp(socket, screen, &state).await;
+            }
+        }
+        (Some("POST"), Some(path)) if path.starts_with("/debug/drop?secs=") => {
+            if !authorized(&request) {
+                reply(socket, "403 Forbidden", "").await;
+            } else if let Ok(seconds @ 1..=300) = path["/debug/drop?secs=".len()..].parse() {
+                reply(socket, "200 OK", "Disconnect queued\n").await;
+                let _ = socket.flush().await;
+                DROP_WIFI.signal(seconds);
+            } else {
+                reply(socket, "400 Bad Request", "expected secs from 1 to 300\n").await;
+            }
+        }
+        (Some("POST"), Some(path)) if path.starts_with("/debug/pause?") => {
+            if !authorized(&request) {
+                reply(socket, "403 Forbidden", "").await;
+            } else {
+                let query = &path["/debug/pause?".len()..];
+                let seconds = parameter(query, "secs").unwrap_or(0).min(86_400);
+                let age = parameter(query, "age").unwrap_or(0).min(86_400);
+                usage::pause(Duration::from_secs(seconds), Duration::from_secs(age));
+                reply(socket, "200 OK", "Polling schedule updated\n").await;
+            }
+        }
+        (Some("POST"), Some(path @ ("/auth" | "/auth/claude"))) => {
+            if !authorized(&request) {
+                reply(socket, "403 Forbidden", "").await;
+                return false;
+            }
+            let Some(length) = content_length(&request).filter(|n| (1..=8192).contains(n)) else {
+                reply(socket, "400 Bad Request", "invalid auth body length\n").await;
+                return false;
+            };
+            let mut body = alloc::vec![0; length];
+            let initial = &buffer[end..len];
+            if initial.len() > length || !continue_upload(socket, &request).await {
+                return false;
+            }
+            body[..initial.len()].copy_from_slice(initial);
+            let mut offset = initial.len();
+            while offset < length {
+                match socket.read(&mut body[offset..]).await {
+                    Ok(n) if n > 0 => offset += n,
+                    _ => return false,
+                }
+            }
+            match storage::provision(&mut *flash.lock().await, path == "/auth/claude", &body) {
+                Ok(()) => {
+                    usage::WAKE.signal(());
+                    reply(socket, "200 OK", "Credentials saved\n").await;
+                }
+                Err(err) => reply(socket, "400 Bad Request", err).await,
+            }
+        }
+        (Some("POST"), Some("/update")) => {
+            if !authorized(&request) {
+                reply(socket, "403 Forbidden", "").await;
+                return false;
+            }
+            let Some(length) = content_length(&request) else {
+                reply(
+                    socket,
+                    "400 Bad Request",
+                    "expected a fixed-length upload\n",
+                )
+                .await;
+                return false;
+            };
+            if !continue_upload(socket, &request).await {
+                return false;
+            }
+            match ota::upload(&mut *flash.lock().await, socket, length, &buffer[end..len]).await {
+                Ok(()) => {
+                    reply(socket, "200 OK", "Update verified, restarting\n").await;
+                    return true;
+                }
+                Err(err) => reply(socket, "400 Bad Request", err).await,
+            }
+        }
+        (Some("POST"), Some(path)) if path.starts_with("/debug/brightness?percent=") => {
+            if !authorized(&request) {
+                reply(socket, "403 Forbidden", "").await;
+            } else if let Ok(percent @ 0..=100) = path["/debug/brightness?percent=".len()..].parse()
+            {
+                backlight::OVERRIDE.store(percent, Ordering::Relaxed);
+                reply(socket, "200 OK", "Brightness override updated\n").await;
+            } else {
+                reply(
+                    socket,
+                    "400 Bad Request",
+                    "expected percent from 0 to 100\n",
+                )
+                .await;
+            }
+        }
+        _ => reply(socket, "404 Not Found", "").await,
+    }
+    false
+}
+
+fn parameter(query: &str, name: &str) -> Option<u64> {
     query
         .split('&')
-        .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
-        .unwrap_or(0)
+        .filter_map(|item| item.split_once('='))
+        .find_map(|(key, value)| {
+            if key == name {
+                value.parse().ok()
+            } else {
+                None
+            }
+        })
 }
 
-/// Reads a request body of up to 16 KB.
-fn read_body(req: &mut Request<&mut EspHttpConnection>) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut body = Vec::new();
-    let mut buf = [0; 512];
-    loop {
-        let n = req.read(&mut buf)?;
-        if n == 0 || body.len() > 16 * 1024 {
-            return Ok(body);
-        }
-        body.extend_from_slice(&buf[..n]);
+fn content_length(request: &httparse::Request<'_, '_>) -> Option<usize> {
+    if request
+        .headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("Transfer-Encoding"))
+    {
+        return None;
     }
+    core::str::from_utf8(header(request, "Content-Length")?)
+        .ok()?
+        .parse()
+        .ok()
 }
 
-fn authorized(req: &Request<&mut EspHttpConnection>) -> bool {
-    req.header("X-Device-Token") == Some(TOKEN)
+async fn continue_upload(socket: &mut TcpSocket<'_>, request: &httparse::Request<'_, '_>) -> bool {
+    !header(request, "Expect").is_some_and(|value| value.eq_ignore_ascii_case(b"100-continue"))
+        || socket
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .is_ok()
 }
 
-fn deny(req: Request<&mut EspHttpConnection>) -> Result<(), Box<dyn Error>> {
-    req.into_status_response(401)?.write_all(b"Unauthorized\n")?;
-    Ok(())
+fn authorized(request: &httparse::Request<'_, '_>) -> bool {
+    let token = header(request, "X-Device-Token");
+    option_env!("DEVICE_TOKEN")
+        .is_some_and(|expected| !expected.is_empty() && token == Some(expected.as_bytes()))
 }
 
-/// Confirms this image boots so a rollback-enabled bootloader keeps it.
-pub fn mark_valid() {
-    if let Ok(mut ota) = EspOta::new() {
-        let _ = ota.mark_running_slot_valid();
+fn header<'a>(request: &httparse::Request<'_, 'a>, name: &str) -> Option<&'a [u8]> {
+    let mut matches = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(name));
+    let value = matches.next()?.value;
+    matches.next().is_none().then_some(value)
+}
+
+async fn reply(socket: &mut TcpSocket<'_>, status: &str, body: &str) {
+    let mut header = String::<160>::new();
+    let _ = write!(
+        header,
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+    );
+    if socket.write_all(header.as_bytes()).await.is_ok() {
+        let _ = socket.write_all(body.as_bytes()).await;
     }
 }
