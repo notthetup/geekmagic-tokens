@@ -55,6 +55,7 @@ fn panic(info: &PanicInfo) -> ! {
 async fn main(spawner: Spawner) -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 98768);
+    esp_alloc::heap_allocator!(size: 64 * 1024);
     let timers = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timers.timer0, peripherals.FROM_CPU_INTR0);
 
@@ -84,8 +85,9 @@ async fn main(spawner: Spawner) -> ! {
         spawner.spawn(net::network(runner).unwrap());
         spawner.spawn(net::connect(controller).unwrap());
         static FLASH: StaticCell<storage::Shared> = StaticCell::new();
-        let flash: &'static storage::Shared =
-            FLASH.init(storage::Shared::new(FlashStorage::new(peripherals.FLASH)));
+        let flash: &'static storage::Shared = FLASH.init(storage::Shared::new(
+            FlashStorage::new(peripherals.FLASH).multicore_auto_park(),
+        ));
         spawner.spawn(net::server(stack, flash).unwrap());
         static TRNG: StaticCell<Trng> = StaticCell::new();
         spawner.spawn(https::run(stack, TRNG.init(Trng::try_new().unwrap()), flash).unwrap());

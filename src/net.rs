@@ -48,7 +48,7 @@ pub async fn connect(mut controller: WifiController<'static>) {
 
 #[embassy_executor::task]
 pub async fn server(stack: Stack<'static>, flash: &'static storage::Shared) {
-    let (mut rx, mut tx) = ([0; 1024], [0; 512]);
+    let (mut rx, mut tx) = ([0; 1024], [0; 4096]);
     stack.wait_config_up().await;
     if let Err(err) = ota::confirm_boot(&mut *flash.lock().await) {
         println!("OTA: {err}");
@@ -121,6 +121,12 @@ async fn serve(socket: &mut TcpSocket<'_>, flash: &storage::Shared, stack: Stack
                 https::CHATGPT.load(Ordering::Relaxed),
                 https::ANTHROPIC.load(Ordering::Relaxed),
                 https::WRONG_ROOT.load(Ordering::Relaxed),
+            );
+            let _ = writeln!(
+                body,
+                "heap: {} used, {} free",
+                esp_alloc::HEAP.used(),
+                esp_alloc::HEAP.free()
             );
             let state = usage::snapshot();
             let uptime = Instant::now().as_secs() as u32;

@@ -18,5 +18,5 @@ espflash save-image --chip esp32 --flash-size 8mb \
 [ "$ip" = --build-only ] && exit 0
 . "$config"
 : "${DEVICE_TOKEN:?set DEVICE_TOKEN in .env}"
-curl -sS --fail-with-body --max-time 120 -H "X-Device-Token: $DEVICE_TOKEN" \
+curl -sS --fail-with-body --max-time 180 -H "Expect:" -H "X-Device-Token: $DEVICE_TOKEN" \
   --data-binary @dist/geekmagic-tokens.bin "http://$ip/update"

@@ -59,9 +59,10 @@ pub async fn upload(
             expected[digest_offset..digest_offset + count - start]
                 .copy_from_slice(&sector[start..count]);
         }
-        slot.erase(offset as u32, (offset + SECTOR) as u32)
-            .and_then(|()| slot.write(offset as u32, &sector[..count]))
-            .map_err(|_| "flash write failed")?;
+        slot.write(offset as u32, &sector[..count]).map_err(|err| {
+            esp_println::println!("OTA slot {target:?} at {offset:#x}: {err:?}");
+            "flash write failed"
+        })?;
     }
 
     let entry = read_partition_table(flash, &mut table)
