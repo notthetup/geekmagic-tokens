@@ -34,10 +34,7 @@ use esp_hal::{
     touch::{Touch, TouchPad},
 };
 use esp_println::println;
-use esp_radio::wifi::{
-    AuthenticationMethodConfig, Config, ControllerConfig, Interface, WifiController,
-    sta::StationConfig,
-};
+use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use esp_storage::FlashStorage;
 use static_cell::StaticCell;
 
@@ -60,17 +57,11 @@ async fn main(spawner: Spawner) -> ! {
     esp_rtos::start(timers.timer0, peripherals.FROM_CPU_INTR0);
 
     let _entropy = TrngSource::new(peripherals.RNG, peripherals.ADC1);
-    let stack = if let (Some(ssid), Some(password)) =
-        (option_env!("WIFI_SSID"), option_env!("WIFI_PASS"))
-    {
-        let station = StationConfig::default()
-            .with_ssid(ssid.try_into().expect("SSID too long"))
-            .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
-                password.try_into().expect("invalid Wi-Fi password"),
-            ));
+    let networks = net::networks();
+    let stack = if let Some(&first) = networks.first() {
         let controller = WifiController::new(
             peripherals.WIFI,
-            ControllerConfig::default().with_initial_config(Config::Station(station)),
+            ControllerConfig::default().with_initial_config(net::station(first)),
         )
         .expect("initialize Wi-Fi");
         static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
@@ -83,7 +74,7 @@ async fn main(spawner: Spawner) -> ! {
             seed,
         );
         spawner.spawn(net::network(runner).unwrap());
-        spawner.spawn(net::connect(controller).unwrap());
+        spawner.spawn(net::connect(controller, networks).unwrap());
         static FLASH: StaticCell<storage::Shared> = StaticCell::new();
         let flash: &'static storage::Shared = FLASH.init(storage::Shared::new(
             FlashStorage::new(peripherals.FLASH).multicore_auto_park(),
@@ -125,21 +116,14 @@ async fn main(spawner: Spawner) -> ! {
         *sample = pad.read();
     }
     samples.sort_unstable();
-    let baseline = samples[samples.len() / 2];
-    TOUCH_BASELINE.store(baseline.into(), Ordering::Relaxed);
-    let mut button = touch::Button::new(baseline);
+    let mut button = touch::Button::new(samples[samples.len() / 2]);
     let mut screen = ui::Screen::Codex;
     let mut last_ip = None;
     let mut last_version = 0;
     let mut last_draw: Option<Instant> = None;
     loop {
-        let sample = pad.read();
-        TOUCH.store(sample.into(), Ordering::Relaxed);
-        TOUCH_MIN.fetch_min(sample.into(), Ordering::Relaxed);
-        TOUCH_MAX.fetch_max(sample.into(), Ordering::Relaxed);
-        let tapped = button.update(sample);
+        let tapped = button.update(pad.read());
         if tapped {
-            TAPS.fetch_add(1, Ordering::Relaxed);
             screen = screen.toggle();
         }
         let ip = stack
@@ -155,7 +139,11 @@ async fn main(spawner: Spawner) -> ! {
             state.ip = ip;
             last_ip = ip;
             last_version = state.version;
-            if let Err(err) = display.draw(screen, &state).await {
+            let started = Instant::now();
+            let result = display.draw(screen, &state).await;
+            // Touch isn't sampled while this runs.
+            DRAW_MS.store(started.elapsed().as_millis() as u32, Ordering::Relaxed);
+            if let Err(err) = result {
                 println!("display: {err:?}");
             } else {
                 SHOWING_CLAUDE.store(matches!(screen, ui::Screen::Claude), Ordering::Relaxed);
@@ -170,8 +158,4 @@ async fn main(spawner: Spawner) -> ! {
 
 pub(crate) static LAST_DRAW_S: AtomicU32 = AtomicU32::new(0);
 pub(crate) static SHOWING_CLAUDE: AtomicBool = AtomicBool::new(false);
-pub(crate) static TAPS: AtomicU32 = AtomicU32::new(0);
-pub(crate) static TOUCH_BASELINE: AtomicU32 = AtomicU32::new(0);
-pub(crate) static TOUCH: AtomicU32 = AtomicU32::new(0);
-pub(crate) static TOUCH_MIN: AtomicU32 = AtomicU32::new(u32::MAX);
-pub(crate) static TOUCH_MAX: AtomicU32 = AtomicU32::new(0);
+pub(crate) static DRAW_MS: AtomicU32 = AtomicU32::new(0);

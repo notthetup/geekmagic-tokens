@@ -35,8 +35,12 @@ Then create `.env` (gitignored, since the values end up in the firmware):
 ```sh
 WIFI_SSID=your-network
 WIFI_PASS=your-password
+WIFI_SSID_2=other-network   # optional second network
+WIFI_PASS_2=other-password
 DEVICE_TOKEN=$(openssl rand -hex 16)   # paste the generated value
 ```
+
+With two networks, the device joins the stronger one it can see at boot, alternating if a join fails. After 3 failed rejoins following a drop, it switches to the other one. `/status` shows which network it is on. Changing networks needs a rebuild and OTA push, but the Codex and Claude logins survive it because they live in NVS.
 
 `DEVICE_TOKEN` protects endpoints that change the device. Use the same token as the installed firmware when updating over Wi-Fi. The local API uses plain HTTP, so run it on a trusted network.
 
@@ -81,7 +85,7 @@ The script mints a 1-year access token with only the `user:profile` scope, so it
 
 | Method and path | Token | What it does |
 |---|---|---|
-| `GET /status` | no | Uptime, redraw age, Wi-Fi attempts, touch samples, brightness, HTTPS checks, and provider status |
+| `GET /status` | no | Uptime, redraw age and duration, Wi-Fi network and attempts, touch samples, brightness, HTTPS checks, and provider status |
 | `GET /debug/screen.bmp` | no | Renders what the panel currently shows |
 | `POST /update` | yes | Raw app image (body) → OTA write and reboot |
 | `POST /auth` | yes | Codex `auth.json` (body) → stored in NVS, polls immediately |

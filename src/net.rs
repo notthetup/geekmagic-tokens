@@ -1,6 +1,6 @@
 use core::{
     fmt::Write as _,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 use embassy_futures::select::{Either, select};
@@ -9,28 +9,72 @@ use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal}
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as _;
 use esp_println::println;
-use esp_radio::wifi::{Interface, WifiController};
-use heapless::String;
+use esp_radio::wifi::{
+    AuthenticationMethodConfig, Config, Interface, WifiController, scan::ScanConfig,
+    sta::StationConfig,
+};
+use heapless::{String, Vec};
 
 use crate::{
-    LAST_DRAW_S, SHOWING_CLAUDE, TAPS, TOUCH, TOUCH_BASELINE, TOUCH_MAX, TOUCH_MIN, backlight,
-    clock, display, https, ota, storage, ui, usage,
+    DRAW_MS, LAST_DRAW_S, SHOWING_CLAUDE, backlight, clock, display, https, ota, storage, touch,
+    ui, usage,
 };
 
 static DROP_WIFI: Signal<CriticalSectionRawMutex, u64> = Signal::new();
 static WIFI_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+/// Index into `networks()` of the network in use.
+static NETWORK: AtomicUsize = AtomicUsize::new(0);
+/// Failed rejoins in a row after a drop before trying the other network.
+const SWITCH_AFTER: u32 = 3;
+
+/// SSID and password, baked in at build time from `.env`.
+pub type Network = (&'static str, &'static str);
+
+/// `WIFI_SSID`/`WIFI_PASS`, plus an optional `WIFI_SSID_2`/`WIFI_PASS_2`.
+pub fn networks() -> Vec<Network, 2> {
+    [
+        (option_env!("WIFI_SSID"), option_env!("WIFI_PASS")),
+        (option_env!("WIFI_SSID_2"), option_env!("WIFI_PASS_2")),
+    ]
+    .into_iter()
+    .filter_map(|(ssid, pass)| Some((ssid.filter(|s| !s.is_empty())?, pass?)))
+    .collect()
+}
+
+pub fn station((ssid, password): Network) -> Config {
+    Config::Station(
+        StationConfig::default()
+            .with_ssid(ssid.try_into().expect("SSID too long"))
+            .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
+                password.try_into().expect("invalid Wi-Fi password"),
+            )),
+    )
+}
 
 #[embassy_executor::task]
 pub async fn network(mut runner: Runner<'static, Interface>) {
     runner.run().await;
 }
 
+/// Joins `networks[0]` (the controller's initial config) or whichever known network is strongest.
+/// Until the first join it alternates on every failure; after a drop it gives the current
+/// network `SWITCH_AFTER` tries first.
 #[embassy_executor::task]
-pub async fn connect(mut controller: WifiController<'static>) {
+pub async fn connect(mut controller: WifiController<'static>, networks: Vec<Network, 2>) {
+    let mut index = strongest(&mut controller, &networks).await.unwrap_or(0);
+    let (mut configured, mut fails, mut joined) = (0, 0, false);
     loop {
+        if index != configured {
+            match controller.set_config(&station(networks[index])) {
+                Ok(()) => configured = index,
+                Err(err) => println!("Wi-Fi switch: {err:?}"),
+            }
+        }
+        NETWORK.store(configured, Ordering::Relaxed);
         WIFI_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         match controller.connect_async().await {
             Ok(_) => {
+                (fails, joined) = (0, true);
                 usage::WAKE.signal(());
                 if let Either::Second(seconds) =
                     select(controller.wait_for_disconnect_async(), DROP_WIFI.wait()).await
@@ -40,10 +84,36 @@ pub async fn connect(mut controller: WifiController<'static>) {
                     continue;
                 }
             }
-            Err(err) => println!("Wi-Fi: {err:?}"),
+            Err(err) => {
+                println!("Wi-Fi {}: {err:?}", networks[configured].0);
+                fails += 1;
+                let switch_after = if joined { SWITCH_AFTER } else { 1 };
+                if fails % switch_after == 0 {
+                    index = (index + 1) % networks.len();
+                }
+            }
         }
         Timer::after_secs(3).await;
     }
+}
+
+/// Index of the known network with the strongest signal, if a scan finds any.
+async fn strongest(controller: &mut WifiController<'_>, networks: &[Network]) -> Option<usize> {
+    if networks.len() < 2 {
+        return None;
+    }
+    let seen = controller
+        .scan_async(&ScanConfig::default())
+        .await
+        .map_err(|err| println!("Wi-Fi scan: {err:?}"))
+        .ok()?;
+    seen.iter()
+        .filter_map(|ap| {
+            let index = networks.iter().position(|n| n.0 == ap.ssid.as_str())?;
+            Some((index, ap.signal_strength))
+        })
+        .max_by_key(|&(_, rssi)| rssi)
+        .map(|(index, _)| index)
 }
 
 #[embassy_executor::task]
@@ -106,25 +176,21 @@ async fn serve(
 
     match (request.method, request.path) {
         (Some("GET"), Some("/status")) => {
-            let mut body = String::<640>::new();
+            let mut body = alloc::string::String::new();
             if let Some(offset) = app_offset {
                 let _ = writeln!(body, "app offset: {offset:#x}");
             }
             let _ = write!(
                 body,
-                "geekmagic-tokens (esp-hal)\nscreen: {}\nbrightness: {}%\ntouch: baseline {}, last {} ({}..{}), taps {}\n",
+                "geekmagic-tokens (esp-hal)\nscreen: {}\nbrightness: {}%\n",
                 if SHOWING_CLAUDE.load(Ordering::Relaxed) {
                     "Claude"
                 } else {
                     "Codex"
                 },
                 backlight::LEVEL.load(Ordering::Relaxed),
-                TOUCH_BASELINE.load(Ordering::Relaxed),
-                TOUCH.load(Ordering::Relaxed),
-                TOUCH_MIN.load(Ordering::Relaxed),
-                TOUCH_MAX.load(Ordering::Relaxed),
-                TAPS.load(Ordering::Relaxed),
             );
+            touch::summary(&mut body);
             let _ = writeln!(
                 body,
                 "clock: {}\nhttps (0 pending, 1 error, 2 timeout, 3 rejected certificate): auth={} chatgpt={} anthropic={} wrong-root={}",
@@ -144,15 +210,18 @@ async fn serve(
             let uptime = Instant::now().as_secs() as u32;
             let _ = writeln!(
                 body,
-                "uptime: {uptime}s\nlast redraw: {}s ago\nwifi attempts: {}\npolls: {}",
+                "uptime: {uptime}s\nlast redraw: {}s ago, took {} ms\nwifi: {}, {} attempt(s)\npolls: {}",
                 uptime.saturating_sub(LAST_DRAW_S.load(Ordering::Relaxed)),
+                DRAW_MS.load(Ordering::Relaxed),
+                networks()
+                    .get(NETWORK.load(Ordering::Relaxed))
+                    .map_or("?", |n| n.0),
                 WIFI_ATTEMPTS.load(Ordering::Relaxed),
                 state.version
             );
-            let mut out = alloc::string::String::from(body.as_str());
-            out += &state.codex.describe("codex");
-            out += &state.claude.describe("claude");
-            reply(socket, "200 OK", &out).await;
+            body += &state.codex.describe("codex");
+            body += &state.claude.describe("claude");
+            reply(socket, "200 OK", &body).await;
         }
         (Some("GET"), Some("/debug/screen.bmp")) => {
             let mut state = usage::snapshot();
