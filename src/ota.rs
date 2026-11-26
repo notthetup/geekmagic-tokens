@@ -31,6 +31,7 @@ pub async fn upload(
         return Err("image does not fit an inactive slot");
     }
 
+    esp_println::println!("OTA: receiving {length} bytes for {target:?}");
     let mut sector = [0; SECTOR];
     let mut expected = [0; DIGEST];
     for offset in (0..length).step_by(SECTOR) {
@@ -40,13 +41,17 @@ pub async fn upload(
         buffered = &buffered[copied..];
         let mut received = copied;
         while received < count {
-            let n = socket
-                .read(&mut sector[received..count])
-                .await
-                .map_err(|_| "upload interrupted")?;
-            if n == 0 {
-                return Err("upload interrupted");
-            }
+            let n = match socket.read(&mut sector[received..count]).await {
+                Ok(n) if n > 0 => n,
+                result => {
+                    esp_println::println!(
+                        "OTA: read stopped at {}/{} bytes: {result:?}",
+                        offset + received,
+                        length,
+                    );
+                    return Err("upload interrupted");
+                }
+            };
             received += n;
         }
 
@@ -65,6 +70,7 @@ pub async fn upload(
         })?;
     }
 
+    esp_println::println!("OTA: verifying {target:?}");
     let entry = read_partition_table(flash, &mut table)
         .and_then(|table| table.find_partition(target_type))
         .map_err(|_| "cannot locate written slot")?
@@ -83,7 +89,7 @@ pub async fn upload(
         .map_err(|_| "could not select new slot")
 }
 
-pub fn confirm_boot(flash: &mut FlashStorage<'_>) -> Result<(), &'static str> {
+pub fn confirm_boot(flash: &mut FlashStorage<'_>) -> Result<u32, &'static str> {
     let mut table = [0; PARTITION_TABLE_MAX_LEN];
     let partition = read_partition_table(flash, &mut table)
         .and_then(|table| table.booted_partition())
@@ -100,5 +106,5 @@ pub fn confirm_boot(flash: &mut FlashStorage<'_>) -> Result<(), &'static str> {
         ota.set_current_ota_state(OtaImageState::Valid)
             .map_err(|_| "could not confirm boot")?;
     }
-    Ok(())
+    Ok(partition.offset())
 }

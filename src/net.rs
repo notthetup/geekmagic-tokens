@@ -48,11 +48,15 @@ pub async fn connect(mut controller: WifiController<'static>) {
 
 #[embassy_executor::task]
 pub async fn server(stack: Stack<'static>, flash: &'static storage::Shared) {
-    let (mut rx, mut tx) = ([0; 1024], [0; 4096]);
+    let (mut rx, mut tx) = ([0; 8192], [0; 4096]);
     stack.wait_config_up().await;
-    if let Err(err) = ota::confirm_boot(&mut *flash.lock().await) {
-        println!("OTA: {err}");
-    }
+    let app_offset = match ota::confirm_boot(&mut *flash.lock().await) {
+        Ok(offset) => Some(offset),
+        Err(err) => {
+            println!("OTA: {err}");
+            None
+        }
+    };
     loop {
         stack.wait_config_up().await;
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
@@ -61,7 +65,7 @@ pub async fn server(stack: Stack<'static>, flash: &'static storage::Shared) {
             Timer::after_millis(100).await;
             continue;
         }
-        let reboot = serve(&mut socket, flash, stack).await;
+        let reboot = serve(&mut socket, flash, stack, app_offset).await;
         socket.close();
         let _ = socket.flush().await;
         if reboot {
@@ -71,7 +75,12 @@ pub async fn server(stack: Stack<'static>, flash: &'static storage::Shared) {
     }
 }
 
-async fn serve(socket: &mut TcpSocket<'_>, flash: &storage::Shared, stack: Stack<'_>) -> bool {
+async fn serve(
+    socket: &mut TcpSocket<'_>,
+    flash: &storage::Shared,
+    stack: Stack<'_>,
+    app_offset: Option<u32>,
+) -> bool {
     let mut buffer = [0; 1024];
     let mut len = 0;
     let mut headers = [httparse::EMPTY_HEADER; 16];
@@ -98,6 +107,9 @@ async fn serve(socket: &mut TcpSocket<'_>, flash: &storage::Shared, stack: Stack
     match (request.method, request.path) {
         (Some("GET"), Some("/status")) => {
             let mut body = String::<640>::new();
+            if let Some(offset) = app_offset {
+                let _ = writeln!(body, "app offset: {offset:#x}");
+            }
             let _ = write!(
                 body,
                 "geekmagic-tokens (esp-hal)\nscreen: {}\nbrightness: {}%\ntouch: baseline {}, last {} ({}..{}), taps {}\n",
@@ -226,6 +238,7 @@ async fn serve(socket: &mut TcpSocket<'_>, flash: &storage::Shared, stack: Stack
                 .await;
                 return false;
             };
+            socket.set_timeout(Some(Duration::from_secs(30)));
             if !continue_upload(socket, &request).await {
                 return false;
             }
@@ -234,7 +247,10 @@ async fn serve(socket: &mut TcpSocket<'_>, flash: &storage::Shared, stack: Stack
                     reply(socket, "200 OK", "Update verified, restarting\n").await;
                     return true;
                 }
-                Err(err) => reply(socket, "400 Bad Request", err).await,
+                Err(err) => {
+                    println!("OTA: {err}");
+                    reply(socket, "400 Bad Request", err).await;
+                }
             }
         }
         (Some("POST"), Some(path)) if path.starts_with("/debug/brightness?percent=") => {
