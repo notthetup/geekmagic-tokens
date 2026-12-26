@@ -180,6 +180,8 @@ async fn serve(
             if let Some(offset) = app_offset {
                 let _ = writeln!(body, "app offset: {offset:#x}");
             }
+            // ChipPowerOn covers both a power cycle and a supply dip deep enough to reset the chip.
+            let _ = writeln!(body, "reset reason: {:?}", esp_hal::system::reset_reason());
             let _ = write!(
                 body,
                 "geekmagic-tokens (esp-hal)\nscreen: {}\nbrightness: {}%\n",
