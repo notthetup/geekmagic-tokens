@@ -5,7 +5,7 @@ Rust firmware that turns a GeekMagic SmallTV Pro into a standalone Codex and Cla
 ![Codex screen](docs/screen.png)
 
 - Bars show percent used, with a reset countdown in the corner (`3h 20m`, `4d 1h`).
-- A tap on the top of the case switches between the Codex and Claude Code screens.
+- The Codex and Claude Code screens alternate every 15 seconds. A tap on the top of the case switches early.
 - The footer shows the device IP, or `Updated Xm ago` once the last reading is more than 3 minutes old (7 for Claude).
 
 ## Hardware
@@ -113,7 +113,7 @@ The firmware uses `esp-hal` for hardware, `esp-radio` and `esp-rtos` for Wi-Fi, 
 
 The poller waits for network time so Mbed TLS can check certificate dates. It polls Codex every minute and Claude every five minutes, one at a time. Credentials are stored in the existing NVS partition. Codex's account and rotated refresh token are stored together after the first refresh. Reauthorize if you switch back to the old firmware after token rotation.
 
-The backlight runs at 70% during the day and 10% from 22:00 to 07:00 Singapore time. The screen redraws on a tap, a poll, an IP change, or every 30 seconds.
+The backlight runs at 70% during the day and 10% from 22:00 to 07:00 Singapore time. The screen redraws when it switches, on a poll or an IP change, and at least every 30 seconds.
 
 Both quota endpoints are internal (ChatGPT's and Anthropic's) and could change without notice. If it does, `/status` will show the parse or HTTP error.
 

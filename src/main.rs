@@ -21,7 +21,7 @@ use core::{
 };
 use embassy_executor::Spawner;
 use embassy_net::StackResources;
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{
     gpio::{Level, Output, OutputConfig},
     rng::{Rng, Trng, TrngSource},
@@ -121,16 +121,19 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_ip = None;
     let mut last_version = 0;
     let mut last_draw: Option<Instant> = None;
+    let mut shown_at = Instant::now();
     loop {
-        let tapped = button.update(pad.read());
-        if tapped {
+        // Screens alternate on a timer; a tap switches early and restarts it.
+        let switch = button.update(pad.read()) || shown_at.elapsed() >= CYCLE;
+        if switch {
             screen = screen.toggle();
+            shown_at = Instant::now();
         }
         let ip = stack
             .and_then(|stack| stack.config_v4())
             .map(|cfg| cfg.address.address());
         let version = usage::version();
-        if tapped
+        if switch
             || ip != last_ip
             || version != last_version
             || last_draw.is_none_or(|at| at.elapsed().as_secs() >= 30)
@@ -155,6 +158,9 @@ async fn main(spawner: Spawner) -> ! {
         Timer::after_millis(15).await;
     }
 }
+
+/// How long each screen stays up before the other one replaces it.
+const CYCLE: Duration = Duration::from_secs(15);
 
 pub(crate) static LAST_DRAW_S: AtomicU32 = AtomicU32::new(0);
 pub(crate) static SHOWING_CLAUDE: AtomicBool = AtomicBool::new(false);
