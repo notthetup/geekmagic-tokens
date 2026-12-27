@@ -16,16 +16,7 @@ pub async fn run(peripheral: TOUCH<'static>, pin: GPIO32<'static>) {
     let touch = Touch::one_shot_mode(peripheral, None);
     let _pad = TouchPad::new(pin, &touch);
     select_gpio32();
-    let mut samples = [0; 21];
-    let mut count = 0;
-    for _ in 0..samples.len() {
-        if let Some(value) = sample().await {
-            samples[count] = value;
-            count += 1;
-        }
-    }
-    samples[..count].sort_unstable();
-    let mut detector = Detector::new(samples[count / 2]);
+    let mut detector = Detector::calibrate(sample).await;
     let mut previous = Instant::now();
     loop {
         let Some(value) = sample().await else {
@@ -39,7 +30,7 @@ pub async fn run(peripheral: TOUCH<'static>, pin: GPIO32<'static>) {
         HIGH.fetch_max(value.into(), Relaxed);
         let baseline = detector.baseline();
         BASELINE.store(baseline, Relaxed);
-        if detector.update(value, now.as_millis()) {
+        if detector.update(value) {
             PRESSES.fetch_add(1, Relaxed);
         }
         critical_section::with(|cs| {

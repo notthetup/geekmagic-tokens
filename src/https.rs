@@ -51,6 +51,11 @@ pub async fn run(stack: Stack<'static>, rng: &'static mut Trng, flash: &'static 
             let _ = with_timeout(paused, usage::WAKE.wait()).await;
             continue;
         }
+        // This cycle handles a pending join or credential change. Leave wakes
+        // raised during the requests for the wait below.
+        if usage::WAKE.try_take().is_some() {
+            claude_due = Instant::now();
+        }
         let client = Client {
             stack,
             tls: &tls,
