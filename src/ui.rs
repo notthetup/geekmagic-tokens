@@ -1,12 +1,16 @@
-use std::time::{Duration, Instant};
+use alloc::{
+    format,
+    string::{String, ToString},
+};
+use embassy_time::{Duration, Instant};
 
 use embedded_graphics::{
     image::{Image, ImageRaw},
     mono_font::{
-        ascii::{FONT_10X20, FONT_8X13},
         MonoTextStyle,
+        ascii::{FONT_8X13, FONT_10X20},
     },
-    pixelcolor::{raw::BigEndian, Rgb565},
+    pixelcolor::{Rgb565, raw::BigEndian},
     prelude::*,
     primitives::{PrimitiveStyle, Rectangle},
     text::{Alignment, Baseline, Text},
@@ -38,47 +42,72 @@ pub fn draw<D>(target: &mut D, screen: Screen, state: &State) -> Result<(), D::E
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    let heading = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
-    let ip = state.ip.map_or_else(|| String::from("Connecting..."), |ip| ip.to_string());
-    let ip = ip.as_str();
-    let (title, logo) = match screen {
-        Screen::Codex => ("Codex", CODEX_LOGO),
-        Screen::Claude => ("Claude Code", CLAUDE_CODE_LOGO),
+    // A strip only needs the elements whose vertical extent intersects it.
+    let bounds = target.bounding_box();
+    let visible = |top, bottom| {
+        bounds.top_left.y < bottom && bounds.top_left.y + bounds.size.height as i32 > top
     };
-    Text::with_baseline(title, Point::new(16, 19), heading, Baseline::Top).draw(target)?;
-    let logo = ImageRaw::<Rgb565, BigEndian>::new(logo, LOGO);
-    Image::new(&logo, Point::new(224 - LOGO as i32, 13)).draw(target)?;
-
+    if visible(13, 45) {
+        let heading = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+        let (title, logo) = match screen {
+            Screen::Codex => ("Codex", CODEX_LOGO),
+            Screen::Claude => ("Claude Code", CLAUDE_CODE_LOGO),
+        };
+        Text::with_baseline(title, Point::new(16, 19), heading, Baseline::Top).draw(target)?;
+        let logo = ImageRaw::<Rgb565, BigEndian>::new(logo, LOGO);
+        Image::new(&logo, Point::new(224 - LOGO as i32, 13)).draw(target)?;
+    }
     let (feed, service, stale_after) = match screen {
         Screen::Codex => (&state.codex, "Codex", Duration::from_secs(180)),
         // Claude polls every 5 minutes, so allow a bit more than one missed poll.
         Screen::Claude => (&state.claude, "Claude", Duration::from_secs(420)),
     };
+    let ip = || {
+        state
+            .ip
+            .map_or_else(|| String::from("Connecting..."), |ip| ip.to_string())
+    };
     match (&feed.reading, feed.problem) {
         (Some(reading), problem) => {
             let now = Instant::now();
-            usage_bar(target, 62, "Session", reading.session, now)?;
-            usage_bar(target, 129, "Weekly", reading.weekly, now)?;
+            for (y, label, window) in [
+                (62, "Session", reading.session),
+                (129, "Weekly", reading.weekly),
+            ] {
+                if visible(y - 13, y + 31) {
+                    usage_bar(target, y, label, window, now)?;
+                }
+            }
+            if !visible(206, 232) {
+                return Ok(());
+            }
             let age = now - reading.at;
             let footer = match problem {
                 Some(Problem::SignInAgain) => String::from("Sign in again"),
-                _ if age > stale_after => format!("Updated {} ago", span(Duration::from_secs(age.as_secs() / 60 * 60))),
-                _ => ip.to_owned(),
+                _ if age > stale_after => format!(
+                    "Updated {} ago",
+                    span(Duration::from_secs(age.as_secs() / 60 * 60))
+                ),
+                _ => ip(),
             };
             footnote(target, &footer)?;
         }
         (None, problem) => {
-            let offline = format!("Can't reach {service}");
-            message(
-                target,
-                match problem {
-                    Some(Problem::NotSignedIn) => "Not signed in",
-                    Some(Problem::SignInAgain) => "Sign in again",
-                    Some(Problem::Offline) => &offline,
-                    None => "Loading...",
-                },
-            )?;
-            footnote(target, ip)?;
+            if visible(107, 133) {
+                let offline = format!("Can't reach {service}");
+                message(
+                    target,
+                    match problem {
+                        Some(Problem::NotSignedIn) => "Not signed in",
+                        Some(Problem::SignInAgain) => "Sign in again",
+                        Some(Problem::Offline) => &offline,
+                        None => "Loading...",
+                    },
+                )?;
+            }
+            if visible(206, 232) {
+                footnote(target, &ip())?;
+            }
         }
     }
     Ok(())
