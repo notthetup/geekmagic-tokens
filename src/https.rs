@@ -91,7 +91,7 @@ impl Client<'_> {
         headers: &[(&str, &str)],
         data: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), Fail> {
-        let result = with_timeout(Duration::from_secs(20), async {
+        let mut request = core::pin::pin!(async {
             let tcp = TcpClient::new(self.stack, self.buffers);
             let dns = DnsSocket::new(self.stack);
             let ca = match root {
@@ -116,9 +116,17 @@ impl Client<'_> {
             let length = response.body().read_to_end().await?.len();
             buffer.truncate(length);
             Ok::<_, reqwless::Error>((status, buffer))
-        })
-        .await;
-        match result {
+        });
+        // TLS and display share a cooperative executor. A handshake step can take
+        // seconds. Defer it until the last strip, even for an in-flight request.
+        let between_frames = core::future::poll_fn(|cx| {
+            if crate::DRAWING.load(core::sync::atomic::Ordering::Relaxed) {
+                cx.waker().wake_by_ref();
+                return core::task::Poll::Pending;
+            }
+            request.as_mut().poll(cx)
+        });
+        match with_timeout(Duration::from_secs(20), between_frames).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(err)) => Err(Fail::offline(format!("HTTPS: {err:?}"))),
             Err(_) => Err(Fail::offline("HTTPS timed out")),

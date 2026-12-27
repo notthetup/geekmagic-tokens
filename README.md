@@ -85,7 +85,7 @@ The script mints a 1-year access token with only the `user:profile` scope, so it
 
 | Method and path | Token | What it does |
 |---|---|---|
-| `GET /status` | no | Uptime, redraw age and duration, Wi-Fi network and attempts, touch samples, brightness, reset reason, OTA slot offset, clock sync, and provider status |
+| `GET /status` | no | Uptime, redraw age, latest and maximum redraw duration, Wi-Fi network and attempts, touch samples, brightness, reset reason, OTA slot offset, clock sync, and provider status |
 | `GET /debug/screen.bmp` | no | Renders what the panel currently shows |
 | `POST /update` | yes | Raw app image (body) → OTA write and reboot |
 | `POST /auth` | yes | Codex `auth.json` (body) → stored in NVS, polls immediately |
@@ -109,7 +109,7 @@ flowchart LR
     P --> TLS[Verified HTTPS]
 ```
 
-The firmware uses `esp-hal` for hardware, `esp-radio` and `esp-rtos` for Wi-Fi, and Embassy for application tasks and TCP/IP. Display writes yield to the network tasks and render eight rows at a time.
+The firmware uses `esp-hal` for hardware, `esp-radio` and `esp-rtos` for Wi-Fi, and Embassy for application tasks and TCP/IP. The display renders only the elements that overlap each eight-row strip. It yields to network tasks between strips and defers TLS work until the frame is complete. The maximum redraw time in `/status` covers all frames since boot and excludes time waiting for a tap to be detected.
 
 The poller waits for network time so Mbed TLS can check certificate dates. It polls Codex every minute and Claude every five minutes, one at a time. Credentials are stored in the existing NVS partition. Codex's account and rotated refresh token are stored together after the first refresh. Reauthorize if you switch back to the old firmware after token rotation.
 

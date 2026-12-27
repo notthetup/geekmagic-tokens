@@ -174,6 +174,13 @@ async fn serve(
     }
 
     match (request.method, request.path) {
+        (Some("GET"), Some("/debug/touch.csv")) => {
+            if authorized(&request) {
+                reply(socket, "200 OK", &touch::trace()).await;
+            } else {
+                reply(socket, "403 Forbidden", "").await;
+            }
+        }
         (Some("GET"), Some("/status")) => {
             let mut body = alloc::string::String::new();
             if let Some(offset) = app_offset {
@@ -203,9 +210,10 @@ async fn serve(
             let uptime = Instant::now().as_secs() as u32;
             let _ = writeln!(
                 body,
-                "uptime: {uptime}s\nlast redraw: {}s ago, took {} ms\nwifi: {}, {} attempt(s)\npolls: {}",
+                "uptime: {uptime}s\nlast redraw: {}s ago, took {} ms (max {} ms)\nwifi: {}, {} attempt(s)\npolls: {}",
                 uptime.saturating_sub(LAST_DRAW_S.load(Ordering::Relaxed)),
                 DRAW_MS.load(Ordering::Relaxed),
+                crate::MAX_DRAW_MS.load(Ordering::Relaxed),
                 networks()
                     .get(NETWORK.load(Ordering::Relaxed))
                     .map_or("?", |n| n.0),

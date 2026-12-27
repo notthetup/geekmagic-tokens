@@ -8,7 +8,7 @@ embassy-executor = "0.10"
 embassy-futures = "0.1"
 embassy-time = "0.5"
 embedded-graphics = "0.8"
-embedded-hal-async = "1"
+embedded-hal = "1"
 embassy-net = { version = "0.9", features = ["dhcpv4", "dns", "medium-ethernet", "tcp", "udp"] }
 esp-alloc = { version = "0.11", features = ["esp32"] }
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32", "esp-alloc", "unstable", "wifi"] }

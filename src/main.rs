@@ -94,8 +94,7 @@ async fn main(spawner: Spawner) -> ! {
     )
     .expect("configure display SPI")
     .with_sck(peripherals.GPIO18)
-    .with_mosi(peripherals.GPIO23)
-    .into_async();
+    .with_mosi(peripherals.GPIO23);
     let mut display = display::Display::new(
         spi,
         Output::new(peripherals.GPIO3, Level::High, OutputConfig::default()),
@@ -107,14 +106,24 @@ async fn main(spawner: Spawner) -> ! {
     let pwm = backlight::setup(peripherals.LEDC, peripherals.GPIO21);
     backlight::update(&pwm);
 
-    let mut button = touch::Button::new(peripherals.TOUCH, peripherals.GPIO32).await;
+    // Keep sampling during redraws and CPU-heavy TLS handshakes.
+    static INPUT: StaticCell<esp_rtos::embassy::InterruptExecutor<2>> = StaticCell::new();
+    let input = INPUT.init(esp_rtos::embassy::InterruptExecutor::new(
+        peripherals.FROM_CPU_INTR2,
+    ));
+    input
+        .start(esp_hal::interrupt::Priority::Priority1)
+        .spawn(touch::run(peripherals.TOUCH, peripherals.GPIO32).unwrap());
+    let mut handled = 0u32;
     let mut screen = ui::Screen::Codex;
     let mut last_ip = None;
     let mut last_version = 0;
     let mut last_draw: Option<Instant> = None;
     loop {
-        let tapped = button.tapped().await;
+        embassy_time::Timer::after_millis(10).await;
+        let tapped = handled != touch::presses();
         if tapped {
+            handled = handled.wrapping_add(1);
             screen = screen.toggle();
         }
         let ip = stack
@@ -131,9 +140,12 @@ async fn main(spawner: Spawner) -> ! {
             last_ip = ip;
             last_version = state.version;
             let started = Instant::now();
+            DRAWING.store(true, Ordering::Relaxed);
             let result = display.draw(screen, &state).await;
-            // Touch isn't sampled while this runs.
-            DRAW_MS.store(started.elapsed().as_millis() as u32, Ordering::Relaxed);
+            DRAWING.store(false, Ordering::Relaxed);
+            let elapsed = started.elapsed().as_millis() as u32;
+            DRAW_MS.store(elapsed, Ordering::Relaxed);
+            MAX_DRAW_MS.fetch_max(elapsed, Ordering::Relaxed);
             if let Err(err) = result {
                 println!("display: {err:?}");
             } else {
@@ -148,4 +160,6 @@ async fn main(spawner: Spawner) -> ! {
 
 pub(crate) static LAST_DRAW_S: AtomicU32 = AtomicU32::new(0);
 pub(crate) static SHOWING_CLAUDE: AtomicBool = AtomicBool::new(false);
+static DRAWING: AtomicBool = AtomicBool::new(false);
+static MAX_DRAW_MS: AtomicU32 = AtomicU32::new(0);
 pub(crate) static DRAW_MS: AtomicU32 = AtomicU32::new(0);

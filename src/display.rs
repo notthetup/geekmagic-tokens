@@ -3,10 +3,10 @@ use crate::{
     usage::State,
 };
 use embassy_time::Timer;
-use embedded_graphics::{pixelcolor::Rgb565, prelude::*};
-use embedded_hal_async::spi::SpiBus;
+use embedded_graphics::{pixelcolor::Rgb565, prelude::*, primitives::Rectangle};
+use embedded_hal::spi::SpiBus;
 use esp_hal::{
-    Async,
+    Blocking,
     gpio::Output,
     spi::{Error, master::Spi},
 };
@@ -16,7 +16,7 @@ const HEIGHT: usize = 240;
 const ROWS: usize = 8;
 
 pub struct Display {
-    spi: Spi<'static, Async>,
+    spi: Spi<'static, Blocking>,
     cs: Output<'static>,
     dc: Output<'static>,
     strip: Strip,
@@ -24,7 +24,7 @@ pub struct Display {
 
 impl Display {
     pub async fn new(
-        spi: Spi<'static, Async>,
+        spi: Spi<'static, Blocking>,
         cs: Output<'static>,
         dc: Output<'static>,
         mut reset: Output<'static>,
@@ -42,47 +42,46 @@ impl Display {
                 pixels: [0; WIDTH * ROWS * 2],
             },
         };
-        display.command(0x11, &[]).await?;
+        display.command(0x11, &[])?;
         Timer::after_millis(120).await;
-        display.command(0x3a, &[0x55]).await?;
-        display.command(0x36, &[0x00]).await?;
-        display.command(0x21, &[]).await?;
-        display.command(0x29, &[]).await?;
+        display.command(0x3a, &[0x55])?;
+        display.command(0x36, &[0x00])?;
+        display.command(0x21, &[])?;
+        display.command(0x29, &[])?;
         Ok(display)
     }
 
     pub async fn draw(&mut self, screen: Screen, state: &State) -> Result<(), Error> {
-        self.command(0x2a, &[0, 0, 0, (WIDTH - 1) as u8]).await?;
+        self.command(0x2a, &[0, 0, 0, (WIDTH - 1) as u8])?;
         for y in (0..HEIGHT).step_by(ROWS) {
             self.strip.y = y as i32;
             self.strip.pixels.fill(0);
             let Ok(()) = ui::draw(&mut self.strip, screen, state);
-            self.command(0x2b, &[0, y as u8, 0, (y + ROWS - 1) as u8])
-                .await?;
-            self.command(0x2c, &[]).await?;
+            self.command(0x2b, &[0, y as u8, 0, (y + ROWS - 1) as u8])?;
+            self.command(0x2c, &[])?;
             self.dc.set_high();
-            self.cs.set_low();
-            let result = SpiBus::write(&mut self.spi, &self.strip.pixels).await;
-            self.cs.set_high();
-            result?;
+            Self::write(&mut self.spi, &mut self.cs, &self.strip.pixels)?;
+            // Let the network run between strips instead of between FIFO writes.
+            embassy_futures::yield_now().await;
         }
         Ok(())
     }
 
-    async fn command(&mut self, command: u8, data: &[u8]) -> Result<(), Error> {
+    fn command(&mut self, command: u8, data: &[u8]) -> Result<(), Error> {
         self.dc.set_low();
-        self.cs.set_low();
-        let result = SpiBus::write(&mut self.spi, &[command]).await;
-        self.cs.set_high();
-        result?;
+        Self::write(&mut self.spi, &mut self.cs, &[command])?;
         if !data.is_empty() {
             self.dc.set_high();
-            self.cs.set_low();
-            let result = SpiBus::write(&mut self.spi, data).await;
-            self.cs.set_high();
-            result?;
+            Self::write(&mut self.spi, &mut self.cs, data)?;
         }
         Ok(())
+    }
+
+    fn write(spi: &mut Spi<'_, Blocking>, cs: &mut Output<'_>, bytes: &[u8]) -> Result<(), Error> {
+        cs.set_low();
+        let result = spi.write(bytes).and_then(|_| spi.flush());
+        cs.set_high();
+        result
     }
 }
 
@@ -92,15 +91,20 @@ struct Strip {
     pixels: [u8; WIDTH * ROWS * 2],
 }
 
-impl OriginDimensions for Strip {
-    fn size(&self) -> Size {
-        Size::new(WIDTH as u32, HEIGHT as u32)
+impl Dimensions for Strip {
+    fn bounding_box(&self) -> Rectangle {
+        Rectangle::new(Point::new(0, self.y), Size::new(WIDTH as u32, ROWS as u32))
     }
 }
 
 impl DrawTarget for Strip {
     type Color = Rgb565;
     type Error = core::convert::Infallible;
+
+    fn fill_solid(&mut self, area: &Rectangle, color: Rgb565) -> Result<(), Self::Error> {
+        let visible = self.bounding_box().intersection(area);
+        self.draw_iter(visible.points().map(|p| Pixel(p, color)))
+    }
 
     fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
     where
