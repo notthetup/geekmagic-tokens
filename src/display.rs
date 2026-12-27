@@ -143,19 +143,21 @@ pub async fn write_bmp<W: embedded_io_async::Write>(
         y: 0,
         pixels: [0; WIDTH * ROWS * 2],
     };
-    let mut bgr = [0; WIDTH * ROWS * 3];
+    let mut bgr = [0; WIDTH * 3];
     for y in (0..HEIGHT).step_by(ROWS) {
         strip.y = y as i32;
         strip.pixels.fill(0);
         let Ok(()) = ui::draw(&mut strip, screen, state);
-        for (pixel, dest) in strip.pixels.chunks_exact(2).zip(bgr.chunks_exact_mut(3)) {
-            let raw = embedded_graphics::pixelcolor::raw::RawU16::new(u16::from_be_bytes([
-                pixel[0], pixel[1],
-            ]));
-            let color = Rgb565::from(raw);
-            dest.copy_from_slice(&[color.b() << 3, color.g() << 2, color.r() << 3]);
+        for row in strip.pixels.chunks_exact(WIDTH * 2) {
+            for (pixel, dest) in row.chunks_exact(2).zip(bgr.chunks_exact_mut(3)) {
+                let raw = embedded_graphics::pixelcolor::raw::RawU16::new(u16::from_be_bytes([
+                    pixel[0], pixel[1],
+                ]));
+                let color = Rgb565::from(raw);
+                dest.copy_from_slice(&[color.b() << 3, color.g() << 2, color.r() << 3]);
+            }
+            out.write_all(&bgr).await?;
         }
-        out.write_all(&bgr).await?;
     }
     Ok(())
 }

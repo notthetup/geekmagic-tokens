@@ -4,6 +4,7 @@ use crate::{
     usage::{self, Fail},
 };
 use alloc::{format, vec::Vec};
+use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_net::{
     Stack,
     dns::DnsSocket,
@@ -17,6 +18,9 @@ use reqwless::{
     client::{HttpClient, TlsConfig},
     request::{Method, RequestBuilder},
 };
+
+/// Longest single HTTPS future poll since boot, excluding time waiting for I/O.
+pub static MAX_POLL_MS: AtomicU32 = AtomicU32::new(0);
 
 const ISRG: &[u8] = include_bytes!("../certs/isrg-x1.der");
 const GTS: &[u8] = include_bytes!("../certs/gts-r4.der");
@@ -125,11 +129,14 @@ impl Client<'_> {
         // TLS and display share a cooperative executor. A handshake step can take
         // seconds. Defer it until the last strip, even for an in-flight request.
         let between_frames = core::future::poll_fn(|cx| {
-            if crate::DRAWING.load(core::sync::atomic::Ordering::Relaxed) {
+            if crate::DRAWING.load(Ordering::Relaxed) {
                 cx.waker().wake_by_ref();
                 return core::task::Poll::Pending;
             }
-            request.as_mut().poll(cx)
+            let start = Instant::now();
+            let result = request.as_mut().poll(cx);
+            MAX_POLL_MS.fetch_max(start.elapsed().as_millis() as u32, Ordering::Relaxed);
+            result
         });
         match with_timeout(Duration::from_secs(20), between_frames).await {
             Ok(Ok(response)) => Ok(response),

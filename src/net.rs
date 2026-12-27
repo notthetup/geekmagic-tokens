@@ -117,7 +117,6 @@ async fn strongest(controller: &mut WifiController<'_>, networks: &[Network]) ->
 
 #[embassy_executor::task]
 pub async fn server(stack: Stack<'static>, flash: &'static storage::Shared) {
-    let (mut rx, mut tx) = ([0; 8192], [0; 4096]);
     stack.wait_config_up().await;
     let app_offset = match ota::confirm_boot(&mut *flash.lock().await) {
         Ok(offset) => Some(offset),
@@ -126,6 +125,20 @@ pub async fn server(stack: Stack<'static>, flash: &'static storage::Shared) {
             None
         }
     };
+    // A connected socket stops listening until its response is acknowledged.
+    embassy_futures::join::join(
+        worker::<8192, 4096>(stack, flash, app_offset),
+        worker::<2048, 1536>(stack, flash, app_offset),
+    )
+    .await;
+}
+
+async fn worker<const RX: usize, const TX: usize>(
+    stack: Stack<'static>,
+    flash: &'static storage::Shared,
+    app_offset: Option<u32>,
+) {
+    let (mut rx, mut tx) = ([0; RX], [0; TX]);
     loop {
         stack.wait_config_up().await;
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
@@ -173,6 +186,26 @@ async fn serve(
         return false;
     }
 
+    // Reject overlapping mutations, including the interval before an OTA reboot.
+    static WRITER: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, bool> =
+        embassy_sync::mutex::Mutex::new(false);
+    let mut writer = if request.method == Some("POST") {
+        match WRITER.try_lock() {
+            Ok(guard) if !*guard => Some(guard),
+            _ => {
+                reply(
+                    socket,
+                    "503 Service Unavailable",
+                    "Another update is in progress\n",
+                )
+                .await;
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+
     match (request.method, request.path) {
         (Some("GET"), Some("/debug/touch.csv")) => {
             if authorized(&request) {
@@ -200,6 +233,11 @@ async fn serve(
             );
             touch::summary(&mut body);
             let _ = writeln!(body, "clock: {}", clock::utc().is_some());
+            let _ = writeln!(
+                body,
+                "max HTTPS poll: {} ms",
+                crate::https::MAX_POLL_MS.load(Ordering::Relaxed)
+            );
             let _ = writeln!(
                 body,
                 "heap: {} used, {} free",
@@ -314,6 +352,7 @@ async fn serve(
             }
             match ota::upload(&mut *flash.lock().await, socket, length, &buffer[end..len]).await {
                 Ok(()) => {
+                    **writer.as_mut().unwrap() = true;
                     reply(socket, "200 OK", "Update verified, restarting\n").await;
                     return true;
                 }

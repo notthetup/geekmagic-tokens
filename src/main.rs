@@ -63,7 +63,8 @@ async fn main(spawner: Spawner) -> ! {
             ControllerConfig::default().with_initial_config(net::station(first)),
         )
         .expect("initialize Wi-Fi");
-        static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+        // DHCP, DNS, two HTTP workers and one outbound HTTPS or NTP socket.
+        static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
         let rng = Rng::new();
         let seed = u64::from(rng.random()) << 32 | u64::from(rng.random());
         let (stack, runner) = embassy_net::new(

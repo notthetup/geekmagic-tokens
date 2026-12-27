@@ -94,7 +94,7 @@ The script mints a 1-year access token with only the `user:profile` scope, so it
 | `POST /debug/pause?secs=N&age=S` | yes | Pauses polling and ages the last readings for stale-screen checks |
 | `POST /debug/drop?secs=N` | yes | Drops Wi‑Fi and holds off reconnecting for N seconds |
 
-Send the token as `X-Device-Token: $DEVICE_TOKEN`.
+Send the token as `X-Device-Token: $DEVICE_TOKEN`. The TV accepts two simultaneous HTTP connections. A second POST while another write is in progress returns HTTP 503. Wait for the first operation to finish before retrying.
 
 ## How it works
 
@@ -110,6 +110,8 @@ flowchart LR
 ```
 
 The firmware uses `esp-hal` for hardware, `esp-radio` and `esp-rtos` for Wi-Fi, and Embassy for application tasks and TCP/IP. The display renders only the elements that overlap each eight-row strip. It yields to network tasks between strips and defers TLS work until the frame is complete. The maximum redraw time in `/status` covers all frames since boot and excludes time waiting for a tap to be detected.
+
+The `max HTTPS poll` field in `/status` measures the longest time an HTTPS request ran without yielding to the shared executor since boot. During that interval the local HTTP server may be slow to respond.
 
 The poller waits for network time so Mbed TLS can check certificate dates. It polls Codex every minute and Claude every five minutes, one at a time. Credentials are stored in the existing NVS partition. Codex's account and rotated refresh token are stored together after the first refresh. Reauthorize if you switch back to the old firmware after token rotation.
 
