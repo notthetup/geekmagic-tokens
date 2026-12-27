@@ -1,11 +1,9 @@
-use alloc::{format, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-
 use crate::{
     providers,
     storage::Shared,
     usage::{self, Fail},
 };
+use alloc::{format, vec::Vec};
 use embassy_net::{
     Stack,
     dns::DnsSocket,
@@ -23,11 +21,6 @@ use reqwless::{
 const ISRG: &[u8] = include_bytes!("../certs/isrg-x1.der");
 const GTS: &[u8] = include_bytes!("../certs/gts-r4.der");
 
-pub static OPENAI_AUTH: AtomicU32 = AtomicU32::new(0);
-pub static CHATGPT: AtomicU32 = AtomicU32::new(0);
-pub static ANTHROPIC: AtomicU32 = AtomicU32::new(0);
-pub static WRONG_ROOT: AtomicU32 = AtomicU32::new(0);
-
 #[embassy_executor::task]
 pub async fn run(stack: Stack<'static>, rng: &'static mut Trng, flash: &'static Shared) {
     crate::clock::init();
@@ -36,7 +29,6 @@ pub async fn run(stack: Stack<'static>, rng: &'static mut Trng, flash: &'static 
     let mut codex = providers::Codex::default();
     let mut claude_due = Instant::now();
     let mut sync_due = Instant::now();
-    let mut diagnosed = false;
     loop {
         stack.wait_config_up().await;
         let rng = Rng::new();
@@ -54,39 +46,6 @@ pub async fn run(stack: Stack<'static>, rng: &'static mut Trng, flash: &'static 
             continue;
         }
 
-        if !diagnosed {
-            for (url, ca, result) in [
-                ("https://auth.openai.com/oauth/token", ISRG, &OPENAI_AUTH),
-                ("https://chatgpt.com/backend-api/wham/usage", GTS, &CHATGPT),
-                ("https://api.anthropic.com/api/oauth/usage", GTS, &ANTHROPIC),
-                (
-                    "https://api.anthropic.com/api/oauth/usage",
-                    ISRG,
-                    &WRONG_ROOT,
-                ),
-            ] {
-                let code = match with_timeout(
-                    Duration::from_secs(15),
-                    request(stack, &tls, &buffers, url, ca),
-                )
-                .await
-                {
-                    Ok(Ok(code)) => u32::from(code),
-                    Ok(Err(reqwless::Error::Tls(mbedtls_rs::SessionError::MbedTls(err))))
-                        if err.code() == mbedtls_rs::sys::MBEDTLS_ERR_X509_CERT_VERIFY_FAILED =>
-                    {
-                        3
-                    }
-                    Ok(Err(err)) => {
-                        esp_println::println!("HTTPS {url}: {err:?}");
-                        1
-                    }
-                    Err(_) => 2,
-                };
-                result.store(code, Relaxed);
-            }
-            diagnosed = true;
-        }
         let paused = usage::pause_remaining();
         if paused > Duration::from_ticks(0) {
             let _ = with_timeout(paused, usage::WAKE.wait()).await;
@@ -109,23 +68,6 @@ pub async fn run(stack: Stack<'static>, rng: &'static mut Trng, flash: &'static 
             claude_due = Instant::now();
         }
     }
-}
-
-async fn request(
-    stack: Stack<'_>,
-    tls: &Tls<'_>,
-    buffers: &TcpClientState<1, 2048, 2048>,
-    url: &str,
-    ca: &[u8],
-) -> Result<u16, reqwless::Error> {
-    let tcp = TcpClient::new(stack, buffers);
-    let dns = DnsSocket::new(stack);
-    let cert = Certificate::new_no_copy(ca).expect("parse bundled CA");
-    let config = TlsConfig::new(TlsVersion::Tls1_2, cert, None, tls.reference());
-    let mut client = HttpClient::new_with_tls(&tcp, &dns, config);
-    let mut request = client.request(Method::GET, url).await?;
-    let mut response_buf = [0; 2048];
-    Ok(request.send(&mut response_buf).await?.status.0)
 }
 
 #[derive(Clone, Copy)]

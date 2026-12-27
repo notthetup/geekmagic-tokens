@@ -16,8 +16,7 @@ use esp_radio::wifi::{
 use heapless::{String, Vec};
 
 use crate::{
-    DRAW_MS, LAST_DRAW_S, SHOWING_CLAUDE, backlight, clock, display, https, ota, storage, touch,
-    ui, usage,
+    DRAW_MS, LAST_DRAW_S, SHOWING_CLAUDE, backlight, clock, display, ota, storage, touch, ui, usage,
 };
 
 static DROP_WIFI: Signal<CriticalSectionRawMutex, u64> = Signal::new();
@@ -193,15 +192,7 @@ async fn serve(
                 backlight::LEVEL.load(Ordering::Relaxed),
             );
             touch::summary(&mut body);
-            let _ = writeln!(
-                body,
-                "clock: {}\nhttps (0 pending, 1 error, 2 timeout, 3 rejected certificate): auth={} chatgpt={} anthropic={} wrong-root={}",
-                clock::utc().is_some(),
-                https::OPENAI_AUTH.load(Ordering::Relaxed),
-                https::CHATGPT.load(Ordering::Relaxed),
-                https::ANTHROPIC.load(Ordering::Relaxed),
-                https::WRONG_ROOT.load(Ordering::Relaxed),
-            );
+            let _ = writeln!(body, "clock: {}", clock::utc().is_some());
             let _ = writeln!(
                 body,
                 "heap: {} used, {} free",

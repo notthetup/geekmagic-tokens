@@ -21,7 +21,7 @@ use core::{
 };
 use embassy_executor::Spawner;
 use embassy_net::StackResources;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::Instant;
 use esp_hal::{
     gpio::{Level, Output, OutputConfig},
     rng::{Rng, Trng, TrngSource},
@@ -31,7 +31,6 @@ use esp_hal::{
     },
     time::Rate,
     timer::timg::TimerGroup,
-    touch::{Touch, TouchPad},
 };
 use esp_println::println;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
@@ -108,32 +107,21 @@ async fn main(spawner: Spawner) -> ! {
     let pwm = backlight::setup(peripherals.LEDC, peripherals.GPIO21);
     backlight::update(&pwm);
 
-    let touch = Touch::continuous_mode(peripherals.TOUCH, None);
-    let mut pad = TouchPad::new(peripherals.GPIO32, &touch);
-    let mut samples = [0; 21];
-    for sample in &mut samples {
-        Timer::after_millis(15).await;
-        *sample = pad.read();
-    }
-    samples.sort_unstable();
-    let mut button = touch::Button::new(samples[samples.len() / 2]);
+    let mut button = touch::Button::new(peripherals.TOUCH, peripherals.GPIO32).await;
     let mut screen = ui::Screen::Codex;
     let mut last_ip = None;
     let mut last_version = 0;
     let mut last_draw: Option<Instant> = None;
-    let mut shown_at = Instant::now();
     loop {
-        // Screens alternate on a timer; a tap switches early and restarts it.
-        let switch = button.update(pad.read()) || shown_at.elapsed() >= CYCLE;
-        if switch {
+        let tapped = button.tapped().await;
+        if tapped {
             screen = screen.toggle();
-            shown_at = Instant::now();
         }
         let ip = stack
             .and_then(|stack| stack.config_v4())
             .map(|cfg| cfg.address.address());
         let version = usage::version();
-        if switch
+        if tapped
             || ip != last_ip
             || version != last_version
             || last_draw.is_none_or(|at| at.elapsed().as_secs() >= 30)
@@ -155,12 +143,8 @@ async fn main(spawner: Spawner) -> ! {
             LAST_DRAW_S.store(Instant::now().as_secs() as u32, Ordering::Relaxed);
         }
         backlight::update(&pwm);
-        Timer::after_millis(15).await;
     }
 }
-
-/// How long each screen stays up before the other one replaces it.
-const CYCLE: Duration = Duration::from_secs(15);
 
 pub(crate) static LAST_DRAW_S: AtomicU32 = AtomicU32::new(0);
 pub(crate) static SHOWING_CLAUDE: AtomicBool = AtomicBool::new(false);

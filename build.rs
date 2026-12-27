@@ -32,7 +32,13 @@ fn main() {
     assert!(output.status.success(), "invalid device configuration");
     let fields: Vec<_> = output.stdout.split(|&b| b == 0).collect();
     assert_eq!(fields.len(), 6, "invalid device configuration fields");
-    let names = ["WIFI_SSID", "WIFI_PASS", "DEVICE_TOKEN", "WIFI_SSID_2", "WIFI_PASS_2"];
+    let names = [
+        "WIFI_SSID",
+        "WIFI_PASS",
+        "DEVICE_TOKEN",
+        "WIFI_SSID_2",
+        "WIFI_PASS_2",
+    ];
     for (name, bytes) in names.into_iter().zip(fields) {
         let value = std::str::from_utf8(bytes).expect("device configuration must be UTF-8");
         assert!(

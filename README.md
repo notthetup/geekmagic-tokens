@@ -5,7 +5,7 @@ Rust firmware that turns a GeekMagic SmallTV Pro into a standalone Codex and Cla
 ![Codex screen](docs/screen.png)
 
 - Bars show percent used, with a reset countdown in the corner (`3h 20m`, `4d 1h`).
-- The Codex and Claude Code screens alternate every 15 seconds. A tap on the top of the case switches early.
+- Tap the top of the case to switch between the Codex and Claude Code screens.
 - The footer shows the device IP, or `Updated Xm ago` once the last reading is more than 3 minutes old (7 for Claude).
 
 ## Hardware
@@ -85,7 +85,7 @@ The script mints a 1-year access token with only the `user:profile` scope, so it
 
 | Method and path | Token | What it does |
 |---|---|---|
-| `GET /status` | no | Uptime, redraw age and duration, Wi-Fi network and attempts, touch samples, brightness, HTTPS checks, and provider status |
+| `GET /status` | no | Uptime, redraw age and duration, Wi-Fi network and attempts, touch samples, brightness, reset reason, OTA slot offset, clock sync, and provider status |
 | `GET /debug/screen.bmp` | no | Renders what the panel currently shows |
 | `POST /update` | yes | Raw app image (body) → OTA write and reboot |
 | `POST /auth` | yes | Codex `auth.json` (body) → stored in NVS, polls immediately |
@@ -117,6 +117,10 @@ The backlight runs at 70% during the day and 10% from 22:00 to 07:00 Singapore t
 
 Both quota endpoints are internal (ChatGPT's and Anthropic's) and could change without notice. If it does, `/status` will show the parse or HTTP error.
 
+## Testing
+
+Run the touch detection tests on the host with `rustc +stable --edition 2024 --test src/touch/button.rs -o target/button-tests && target/button-tests` after building the firmware. On the TV, compare the touch range and press count in `/status` before and after tapping the case. A held finger should count once.
+
 ## Logos
 
 `assets/codex.raw` and `assets/claude-code.raw` are 32×32 big-endian RGB565 images drawn on black, generated from the SVGs next to them (from [Lobe Icons](https://github.com/lobehub/lobe-icons)):
@@ -133,5 +137,4 @@ To go back to stock, the vendor image is `firmware/PRO_V3.3.75EN` in [GeekMagicC
 
 ## Troubleshooting
 
-- **Build changes to `sdkconfig.defaults` don't apply:** `ESP_IDF_SDKCONFIG_DEFAULTS` in `.cargo/config.toml` points at it; touching the file triggers an ESP-IDF rebuild, which needs network access to Espressif and PyPI.
 - **Xtensa LLVM crash deserializing JSON:** use `f64`, not `f32`, for floats.
